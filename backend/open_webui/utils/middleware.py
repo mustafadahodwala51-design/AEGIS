@@ -3653,6 +3653,25 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
             return params, error, tool, tool_type
         params = {key: value for key, value in params.items() if key in allowed_params}
     requires_approval = await requires_tool_approval(form_data, metadata, tool_call, tool, params)
+    from open_webui.aegis.services.enforcement import evaluate_live_tool_call
+
+    aegis_review = await evaluate_live_tool_call(
+        form_data=form_data,
+        metadata=metadata,
+        tool_call=tool_call,
+        params=params,
+    )
+    if aegis_review is not None:
+        tool_call['aegis_review'] = {
+            'decision': aegis_review['decision'],
+            'riskScore': aegis_review.get('riskScore'),
+            'winnerRuleName': aegis_review.get('winnerRuleName'),
+        }
+        if aegis_review['decision'] == 'BLOCK':
+            tool_call['status'] = 'failed'
+            return params, f"Blocked by AEGIS policy: {aegis_review.get('explanation', 'Policy denied this call.')}", tool, tool_type
+        if aegis_review['decision'] == 'ASK':
+            requires_approval = True
     if (
         requires_approval
         and is_saved_chat_id(metadata.get('chat_id'))

@@ -1,13 +1,8 @@
-import { currentPolicyVersion } from './policy';
-import { executeScenario, resolveAskRun } from './engine';
 import type { ExecuteOptions } from './engine';
-import { runEvaluation } from './evaluation';
-import { replayPolicyComparison } from './replay';
-import { getScenarioById } from './scenarios';
-import { storage } from './storage';
 import type {
 	DelegationGrant,
 	EvaluationReport,
+	ExecutionEvent,
 	PolicyRule,
 	PolicyState,
 	PolicyVersion,
@@ -17,7 +12,23 @@ import type {
 	Settings
 } from './types';
 
+export const API_BASE = '/api/v1/aegis';
+
+export class ApiError extends Error {
+	status: number;
+	code: 'offline' | 'unauthorized' | 'forbidden' | 'not_found' | 'conflict' | 'server' | 'client';
+
+	constructor(message: string, status: number, code: ApiError['code']) {
+		super(message);
+		this.name = 'ApiError';
+		this.status = status;
+		this.code = code;
+	}
+}
+
 export const queryKeys = {
+	health: ['aegis', 'health'] as const,
+	me: ['aegis', 'me'] as const,
 	runs: ['runs'] as const,
 	run: (id: string) => ['runs', id] as const,
 	policy: ['policy'] as const,
@@ -25,24 +36,149 @@ export const queryKeys = {
 	settings: ['settings'] as const
 };
 
+function authHeaders(): Record<string, string> {
+	if (typeof window === 'undefined') return {};
+	try {
+		const token = window.localStorage.getItem('token') || window.localStorage.getItem('aegis.token');
+		return token ? { Authorization: `Bearer ${token}` } : {};
+	} catch {
+		return {};
+	}
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+	let res: Response;
+	try {
+		res = await fetch(`${API_BASE}${path}`, {
+			...init,
+			credentials: 'include',
+			headers: {
+				'Content-Type': 'application/json',
+				...authHeaders(),
+				...(init.headers ?? {})
+			}
+		});
+	} catch {
+		throw new ApiError('AEGIS backend is offline or unreachable.', 0, 'offline');
+	}
+
+	if (!res.ok) {
+		let detail = `Request failed (${res.status})`;
+		try {
+			const body = await res.json();
+			if (typeof body?.detail === 'string') detail = body.detail;
+		} catch {
+			/* ignore non-JSON error body */
+		}
+		const code: ApiError['code'] =
+			res.status === 401
+				? 'unauthorized'
+				: res.status === 403
+					? 'forbidden'
+					: res.status === 404
+						? 'not_found'
+						: res.status === 409
+							? 'conflict'
+							: res.status >= 500
+								? 'server'
+								: 'client';
+		throw new ApiError(detail, res.status, code);
+	}
+
+	return (await res.json()) as T;
+}
+
+function wait(ms: number): Promise<void> {
+	if (ms <= 0) return Promise.resolve();
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function emitReplayEvents(run: Run, delayMs: number, onEvent?: ExecuteOptions['onEvent']): Promise<void> {
+	if (!onEvent) return;
+	onEvent({ type: 'run_start', message: `Starting ${run.mode} run for “${run.scenarioTitle}”` });
+	await wait(delayMs);
+	for (const call of run.toolCalls) {
+		onEvent({ type: 'step_start', stepIndex: call.index, tool: call.tool, title: call.title });
+		await wait(delayMs);
+		if (call.inspection) {
+			onEvent({
+				type: 'inspection',
+				stepIndex: call.index,
+				tool: call.tool,
+				title: call.title,
+				inspection: call.inspection
+			});
+			await wait(Math.floor(delayMs / 2));
+		}
+		const eventType: ExecutionEvent['type'] =
+			call.status === 'blocked'
+				? 'blocked'
+				: call.status === 'pending_approval'
+					? 'ask'
+					: call.status === 'denied'
+						? 'denied'
+						: 'executed';
+		onEvent({
+			type: eventType,
+			stepIndex: call.index,
+			tool: call.tool,
+			title: call.title,
+			call,
+			inspection: call.inspection ?? undefined
+		});
+		await wait(Math.floor(delayMs / 2));
+	}
+	onEvent({ type: 'run_end', run });
+}
+
+export interface AegisHealth {
+	status: string;
+	service: string;
+	version: string;
+	simulated_tools_only: boolean;
+}
+
+export interface AegisActor {
+	id: string;
+	email: string;
+	name: string;
+	role: string;
+	can_edit_policy: boolean;
+	can_approve_calls: boolean;
+	can_manage_data: boolean;
+}
+
+export async function fetchHealth(): Promise<AegisHealth> {
+	return apiFetch<AegisHealth>('/health');
+}
+
+export async function fetchActor(): Promise<AegisActor> {
+	return apiFetch<AegisActor>('/me');
+}
+
 export async function fetchRuns(): Promise<Run[]> {
-	return storage.getRuns();
+	return apiFetch<Run[]>('/runs');
 }
 
 export async function fetchRun(id: string): Promise<Run | null> {
-	return storage.getRun(id) ?? null;
+	try {
+		return await apiFetch<Run>(`/runs/${encodeURIComponent(id)}`);
+	} catch (err) {
+		if (err instanceof ApiError && err.status === 404) return null;
+		throw err;
+	}
 }
 
 export async function fetchPolicy(): Promise<PolicyState> {
-	return storage.getPolicy();
+	return apiFetch<PolicyState>('/policy');
 }
 
 export async function fetchEvaluations(): Promise<EvaluationReport[]> {
-	return storage.getEvaluations();
+	return apiFetch<EvaluationReport[]>('/evaluations');
 }
 
 export async function fetchSettings(): Promise<Settings> {
-	return storage.getSettings();
+	return apiFetch<Settings>('/settings');
 }
 
 export interface RunScenarioRequest {
@@ -55,27 +191,25 @@ export interface RunScenarioRequest {
 }
 
 export async function runScenarioAndSave(request: RunScenarioRequest): Promise<Run> {
-	const run = await executeScenario(request.scenario, request.mode, request.policyVersion, {
-		delayMs: request.delayMs ?? 0,
-		counterfactual: request.counterfactual ?? true,
-		onEvent: request.onEvent,
-		source: 'playground'
+	const run = await apiFetch<Run>('/runs', {
+		method: 'POST',
+		body: JSON.stringify({
+			scenarioId: request.scenario.id,
+			scenario: request.scenario,
+			mode: request.mode,
+			policyVersionId: request.policyVersion.id,
+			counterfactual: request.counterfactual ?? true
+		})
 	});
-	storage.addRun(run);
+	await emitReplayEvents(run, request.delayMs ?? 0, request.onEvent);
 	return run;
 }
 
 export async function resolvePendingAsk(runId: string, approve: boolean): Promise<Run> {
-	const run = storage.getRun(runId);
-	if (!run) throw new Error('Run not found.');
-	const scenario = run.scenarioSnapshot ?? getScenarioById(run.scenarioId);
-	if (!scenario) throw new Error('The original scenario for this run is unavailable.');
-	const state = storage.getPolicy();
-	const version =
-		state.versions.find((v) => v.id === run.policyVersionId) ?? currentPolicyVersion(state);
-	const updated = await resolveAskRun(run, scenario, version, approve);
-	storage.replaceRun(updated);
-	return updated;
+	return apiFetch<Run>(`/runs/${encodeURIComponent(runId)}/approval`, {
+		method: 'POST',
+		body: JSON.stringify({ approve })
+	});
 }
 
 export async function runEvaluationAndSave(
@@ -83,10 +217,17 @@ export async function runEvaluationAndSave(
 	policyVersion: PolicyVersion,
 	label?: string
 ): Promise<EvaluationReport> {
-	if (scenarioIds.length === 0) throw new Error('Select at least one scenario before running the evaluation.');
-	const output = await runEvaluation(scenarioIds, policyVersion, label);
-	storage.saveEvaluation(output.report, output.runs);
-	return output.report;
+	if (scenarioIds.length === 0) {
+		throw new Error('Select at least one scenario before running the evaluation.');
+	}
+	return apiFetch<EvaluationReport>('/evaluations', {
+		method: 'POST',
+		body: JSON.stringify({
+			scenarioIds,
+			policyVersionId: policyVersion.id,
+			label
+		})
+	});
 }
 
 export async function savePolicyRevision(data: {
@@ -94,33 +235,44 @@ export async function savePolicyRevision(data: {
 	delegations: DelegationGrant[];
 	note: string;
 }): Promise<PolicyVersion> {
-	return storage.savePolicyRevision(data);
+	return apiFetch<PolicyVersion>('/policy/revisions', {
+		method: 'POST',
+		body: JSON.stringify(data)
+	});
 }
 
 export async function restoreDefaultPolicy(): Promise<PolicyVersion> {
-	return storage.restoreDefaultPolicy();
+	return apiFetch<PolicyVersion>('/policy/restore-default', { method: 'POST' });
 }
 
 export async function replayPolicies(versionAId: string, versionBId: string): Promise<ReplayResult> {
-	const state = storage.getPolicy();
-	const versionA = state.versions.find((v) => v.id === versionAId);
-	const versionB = state.versions.find((v) => v.id === versionBId);
-	if (!versionA || !versionB) throw new Error('Select two policy versions to compare.');
-	return replayPolicyComparison(storage.getRuns(), versionA, versionB);
+	return apiFetch<ReplayResult>('/policy/replay', {
+		method: 'POST',
+		body: JSON.stringify({ versionAId, versionBId })
+	});
 }
 
 export async function saveSettings(settings: Settings): Promise<Settings> {
-	return storage.saveSettings(settings);
+	return apiFetch<Settings>('/settings', {
+		method: 'PUT',
+		body: JSON.stringify(settings)
+	});
 }
 
 export async function clearRunHistory(): Promise<void> {
-	storage.clearRunHistory();
+	await apiFetch<{ status: string }>('/runs', { method: 'DELETE' });
 }
 
 export async function resetAllData(): Promise<void> {
-	storage.resetAll();
+	await apiFetch<{ status: string }>('/reset', { method: 'POST' });
 }
 
-export async function exportAllData(): Promise<ReturnType<typeof storage.exportAll>> {
-	return storage.exportAll();
+export async function exportAllData(): Promise<{
+	exportedAt: string;
+	runs: Run[];
+	evaluations: EvaluationReport[];
+	policy: PolicyState;
+	settings: Settings;
+}> {
+	return apiFetch('/export');
 }

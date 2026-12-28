@@ -854,6 +854,10 @@ if ENABLE_RUNTIMES:
 app.include_router(automations.router, prefix='/api/v1/automations', tags=['automations'])
 app.include_router(calendar.router, prefix='/api/v1/calendars', tags=['calendars'])
 
+from open_webui.aegis.api.router import router as aegis_router
+
+app.include_router(aegis_router, prefix='/api/v1/aegis', tags=['aegis'])
+
 # SCIM 2.0 API for identity management
 if ENABLE_SCIM:
     app.include_router(scim.router, prefix='/api/v1/scim/v2', tags=['scim'])

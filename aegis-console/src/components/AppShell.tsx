@@ -4,17 +4,19 @@ import { useQuery } from '@tanstack/react-query';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
 	Activity,
+	AlertTriangle,
 	BarChart3,
 	BookOpenCheck,
 	Bot,
 	GitBranch,
 	LayoutDashboard,
+	Loader2,
 	Menu,
 	Settings as SettingsIcon,
 	ShieldCheck,
 	X
 } from 'lucide-react';
-import { fetchPolicy, fetchSettings, queryKeys } from '@/lib/api';
+import { ApiError, fetchActor, fetchHealth, fetchPolicy, fetchSettings, queryKeys } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
 const NAV_GROUPS = [
@@ -61,8 +63,8 @@ function BrandMark({ compact = false, workspaceName }: { compact?: boolean; work
 }
 
 function SidebarBody({ onNavigate }: { onNavigate?: () => void }) {
-	const { data: policy } = useQuery({ queryKey: queryKeys.policy, queryFn: fetchPolicy });
-	const { data: settings } = useQuery({ queryKey: queryKeys.settings, queryFn: fetchSettings });
+	const { data: policy } = useQuery({ queryKey: queryKeys.policy, queryFn: fetchPolicy, retry: false });
+	const { data: settings } = useQuery({ queryKey: queryKeys.settings, queryFn: fetchSettings, retry: false });
 	const activeVersion = policy?.versions.find((v) => v.id === policy.currentVersionId);
 	return (
 		<div className="flex h-full flex-col">
@@ -119,10 +121,10 @@ function SidebarBody({ onNavigate }: { onNavigate?: () => void }) {
 							<span className="absolute inline-flex h-full w-full rounded-full bg-success/40" />
 							<span className="relative inline-flex h-2 w-2 rounded-full bg-success" />
 						</span>
-						<span className="text-xs font-semibold text-navy">Local deterministic engine</span>
+						<span className="text-xs font-semibold text-navy">AEGIS backend API</span>
 					</div>
 					<p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-						Inspections and metrics are computed in this browser. No data leaves your machine.
+						Connected via Vite proxy to /api/v1/aegis. Simulated tools only.
 					</p>
 					<div className="mt-2.5 flex items-center justify-between border-t border-slate-200 pt-2 text-[10px] text-slate-500">
 						<span className="font-medium uppercase tracking-wider">Active policy</span>
@@ -139,9 +141,52 @@ function SidebarBody({ onNavigate }: { onNavigate?: () => void }) {
 export function AppShell({ children }: { children: ReactNode }) {
 	const [mobileOpen, setMobileOpen] = useState(false);
 	const location = useLocation();
-	const { data: settings } = useQuery({ queryKey: queryKeys.settings, queryFn: fetchSettings });
+	const { data: settings } = useQuery({ queryKey: queryKeys.settings, queryFn: fetchSettings, retry: false });
+	const healthQuery = useQuery({ queryKey: queryKeys.health, queryFn: fetchHealth, retry: false });
+	const actorQuery = useQuery({
+		queryKey: queryKeys.me,
+		queryFn: fetchActor,
+		retry: false,
+		enabled: healthQuery.isSuccess
+	});
 	const workspaceName = settings?.workspaceName?.trim() || 'AEGIS';
 	const reduceMotion = useReducedMotion();
+
+	const connectionBanner = healthQuery.isLoading ? (
+		<div
+			role="status"
+			className="mb-4 flex items-center gap-2 rounded-lg border border-slate-200 bg-surface px-3.5 py-2.5 text-xs text-slate-600"
+		>
+			<Loader2 className="h-3.5 w-3.5 animate-spin text-info" />
+			<span>Connecting to AEGIS backend…</span>
+		</div>
+	) : healthQuery.isError ? (
+		<div
+			role="alert"
+			className="mb-4 flex items-center gap-2 rounded-lg border border-danger/30 bg-danger/10 px-3.5 py-2.5 text-xs text-danger-fg"
+		>
+			<AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+			<span>
+				AEGIS backend is offline or unreachable at <code>/api/v1/aegis</code>. Start the FastAPI server and retry.
+			</span>
+		</div>
+	) : actorQuery.isError ? (
+		<div
+			role="alert"
+			className="mb-4 flex items-center gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3.5 py-2.5 text-xs text-warning-fg"
+		>
+			<AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+			<span>
+				{actorQuery.error instanceof ApiError && actorQuery.error.code === 'unauthorized'
+					? 'Sign in to AEGIS to load policies, runs, and evaluations.'
+					: actorQuery.error instanceof ApiError && actorQuery.error.code === 'forbidden'
+						? 'Your account does not have permission to access the AEGIS console.'
+						: actorQuery.error instanceof Error
+							? actorQuery.error.message
+							: 'Unable to load AEGIS session.'}
+			</span>
+		</div>
+	) : null;
 
 	useEffect(() => {
 		setMobileOpen(false);
@@ -206,6 +251,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 						transition={{ duration: 0.16, ease: 'easeOut' }}
 						className="mx-auto w-full max-w-[1480px] px-4 py-6 sm:px-6 lg:px-8 lg:py-7"
 					>
+						{connectionBanner}
 						{children}
 					</motion.div>
 				</AnimatePresence>
